@@ -1,0 +1,12 @@
+import assert from 'node:assert/strict';
+import {reconnectDelay,ControlGate} from '../static/network.mjs';
+assert.equal(reconnectDelay(0,.5),500);
+assert.equal(reconnectDelay(100,.5),10000);
+const gate=new ControlGate();
+assert.ok(gate.shouldSend('forward',0,0));
+assert.equal(gate.shouldSend('forward',50,0),false);
+assert.ok(gate.shouldSend('stop',51,0));
+assert.equal(gate.shouldSend('reverse',52,4096),false);
+assert.ok(gate.shouldSend('stop',151,0));
+gate.reset();assert.ok(gate.shouldSend('stop',152,0));
+console.log('Control heartbeat, immediate stop, congestion gate and reconnect backoff passed.');

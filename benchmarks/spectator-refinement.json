@@ -1,0 +1,30 @@
+[
+  {
+    "viewers": 300,
+    "seconds": 20,
+    "received_fps_min": 19.15,
+    "received_fps_avg": 19.17,
+    "simulation_ratio": 0.767,
+    "latency_p95_ms": 50.27,
+    "gap_p95_ms": 73.23,
+    "errors": 0,
+    "outbound_mbps": 1694.7,
+    "client_cpu_cores": 6.83,
+    "active_policies": 4,
+    "pass": false
+  },
+  {
+    "viewers": 400,
+    "seconds": 20,
+    "received_fps_min": 17.95,
+    "received_fps_avg": 18.01,
+    "simulation_ratio": 0.718,
+    "latency_p95_ms": 57.5,
+    "gap_p95_ms": 81.43,
+    "errors": 0,
+    "outbound_mbps": 2122.8,
+    "client_cpu_cores": 7.09,
+    "active_policies": 4,
+    "pass": false
+  }
+]
