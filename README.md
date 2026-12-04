@@ -1,4 +1,4 @@
-# Duck Race · Microduck 局域网竞速
+# Duck Race · Microduck
 
 真实 MuJoCo + BAM M6 + ONNX 推理驱动的多人比赛。服务端执行物理仿真，浏览器通过 WebSocket 获取实际机器人网格姿态并用 Three.js 渲染。无实体机器人连接或控制。
 
