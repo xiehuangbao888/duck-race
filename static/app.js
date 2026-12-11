@@ -6,20 +6,47 @@ import {decodeState} from '/static/wire.mjs?v=20261202-quat2';
 import {PoseStream} from '/static/pose-stream.mjs?v=20261202-quat2';
 const elements=new Map();
 const $=id=>{if(!elements.has(id))elements.set(id,document.getElementById(id));return elements.get(id)};
-let identity=JSON.parse(sessionStorage.getItem('duck-player')||'null'), state=null, socket, view='follow', geometry=null;
+const VALID_ROOMS=['room-1','room-2'];
+const ROOM_META={'room-1':{name:'1 号房间',track:'TRACK 01'},'room-2':{name:'2 号房间',track:'TRACK 02'}};
+function resolveRoom(){
+ const m=location.pathname.match(/^\/room\/([^/]+)/);
+ const r=(m&&m[1])||new URLSearchParams(location.search).get('room');
+ return VALID_ROOMS.includes(r)?r:'room-1';
+}
+function identityKey(room){return 'duck-player:'+room}
+function loadIdentity(room){const stored=sessionStorage.getItem(identityKey(room))||(room==='room-1'?sessionStorage.getItem('duck-player'):null);return JSON.parse(stored||'null')}
+let currentRoom=resolveRoom(), identity=loadIdentity(currentRoom), state=null, socket, view='follow', geometry=null;
 const ducks=new Map(), keys=new Set(); let toastTimer;
 function toast(message){$('toast').textContent=message;$('toast').hidden=false;clearTimeout(toastTimer);toastTimer=setTimeout(()=>$('toast').hidden=true,5000)}
-async function api(path,body,headers={}){const r=await fetch('/api/'+path,{method:'POST',headers:{...(identity?{'Authorization':'Bearer '+identity.token}:{}),...(body instanceof ArrayBuffer?{}:{'Content-Type':'application/json'}),...headers},body:body instanceof ArrayBuffer?body:JSON.stringify(body)});if(!r.ok)throw Error(await r.text());return r.json()}
+function roomQuery(path){return path+(path.includes('?')?'&':'?')+'room='+encodeURIComponent(currentRoom)}
+async function api(path,body,headers={}){const r=await fetch('/api/'+roomQuery(path),{method:'POST',headers:{...(identity?{'Authorization':'Bearer '+identity.token}:{}),...(body instanceof ArrayBuffer?{}:{'Content-Type':'application/json'}),...headers},body:body instanceof ArrayBuffer?body:JSON.stringify(body)});if(!r.ok)throw Error(await r.text());return r.json()}
 function handle(fn){return async()=>{try{await fn()}catch(e){toast(e.message)}}}
-function saveIdentity(value){identity=value;if(value)sessionStorage.setItem('duck-player',JSON.stringify(value));else sessionStorage.removeItem('duck-player');updatePanels();updatePlayback()}
+function saveIdentity(value){identity=value;if(value)sessionStorage.setItem(identityKey(currentRoom),JSON.stringify(value));else{sessionStorage.removeItem(identityKey(currentRoom));if(currentRoom==='room-1')sessionStorage.removeItem('duck-player')}updatePanels();updatePlayback()}
 function updatePanels(){ $('join-panel').hidden=!!identity;$('player-panel').hidden=!identity; }
+function updateRoomChrome(){
+ const meta=ROOM_META[currentRoom]||ROOM_META['room-1'];
+ $('room-title').textContent=meta.name;
+ $('track-room').textContent=meta.track;
+ document.title=`DUCK / RACE · ${meta.name}`;
+ document.querySelectorAll('.room-tab').forEach(link=>{
+  link.classList.toggle('active',link.dataset.room===currentRoom);
+ });
+}
+function renderRoomTabs(rooms){
+ if(!Array.isArray(rooms))return;
+ for(const rm of rooms){
+  const el=$('room-meta-'+rm.id);
+  if(el)el.textContent=`赛 ${rm.players}/${rm.max_players} · 看 ${rm.spectators??0}`;
+  if(rm.id===currentRoom&&$('spectator-count'))$('spectator-count').textContent=String(rm.spectators??0);
+ }
+}
 $('join').onclick=handle(async()=>{saveIdentity(await api('join',{name:$('nickname').value}));socket?.send(JSON.stringify({type:'auth',token:identity.token}));});
 $('nickname').onkeydown=e=>{if(e.key==='Enter')$('join').click()};
 $('leave').onclick=handle(async()=>{await api('action',{op:'leave'});saveIdentity(null)});
 async function loadModel(builtin){if(!identity)return;const file=$('model-file').files[0];if(!builtin&&(!file||file.size>32*1024*1024))throw Error('请选择不超过 32 MB 的 ONNX 文件');$('model-status').textContent='正在检查模型并建立仿真，请稍候…';$('builtin').disabled=true;$('ready').disabled=true;try{await api('model'+(builtin?'?builtin=1':''),builtin?{}:await file.arrayBuffer(),builtin?{}:{'X-Policy-Contract':'microduck-61-v1','X-Model-Name-Encoded':encodeURIComponent('自训 / '+file.name)});await fetchGeometry();toast('模型已就绪，可以准备比赛')}finally{$('builtin').disabled=false;$('model-status').textContent='请查看选手列表中的模型状态'}}
 $('builtin').onclick=handle(()=>loadModel(true));$('model-file').onchange=handle(async()=>{try{await loadModel(false)}finally{$('model-file').value=''}});
 for(const op of ['ready','start','reset'])$(op).onclick=handle(()=>api('action',{op}));
-$('share').onclick=handle(async()=>{try{await navigator.clipboard.writeText(location.href);toast('邀请链接已复制')}catch{toast('将地址栏网址发送给同一局域网的朋友：'+location.origin)}});
+$('share').onclick=handle(async()=>{const url=`${location.origin}/room/${currentRoom}`;try{await navigator.clipboard.writeText(url);toast(`已复制${ROOM_META[currentRoom].name}邀请链接`)}catch{toast('将网址发送给朋友：'+url)}});
 let speedKey='',reverseSpeedKey='';
 $('save-model-speed').onclick=handle(async()=>{await api('action',{op:'speed',max_speed:Number($('model-max-speed').value)});toast('最大指令速度已更新')});
 $('save-reverse-speed').onclick=handle(async()=>{await api('action',{op:'reverse_speed',reverse_speed:Number($('reverse-speed').value)});toast('后退速度已更新，需重新准备比赛')});
@@ -52,7 +79,7 @@ function renderPodium(s){
   $('top-progress-'+i).style.width=record?'100%':'0%';
  }
 }
-function renderUI(s){renderPodium(s);const me=s.players.find(p=>p.id===identity?.id);syncModelSpeed(me,s);$('count').textContent=`${s.players.length} / 3`;$('phase').textContent=({lobby:'等待准备',countdown:'发车倒计时',running:'比赛进行中',finished:'比赛结束'})[s.phase];$('clock').textContent=`${Math.floor(s.time/60).toString().padStart(2,'0')}:${(s.time%60).toFixed(2).padStart(5,'0')}`;$('host-panel').hidden=!identity||s.host!==identity.id;$('start').disabled=s.phase!=='lobby'||!s.players.every(p=>p.ready&&p.connected);$('reset').disabled=s.phase==='lobby';$('ready').disabled=s.phase!=='lobby'||!me?.model;$('builtin').disabled=s.phase!=='lobby';$('model-file').disabled=s.phase!=='lobby';$('ready').textContent=me?.ready?'已准备 · 取消准备':'准备比赛';$('myname').textContent=me?.name||'';$('model-label').textContent=me?.model||'选择 .onnx 文件，最大 32 MB';$('speed').textContent=(me?.speed||0).toFixed(2);$('distance').textContent=Math.max(0,me?.pos?.[0]||0).toFixed(2);$('performance').textContent=s.rtf<.85?`仿真负载高 ×${s.rtf.toFixed(2)}`:'实时仿真';$('announcement').textContent=s.phase==='countdown'?`${Math.ceil(s.countdown)} · 准备出发`:s.phase==='finished'?'本轮结束 · 查看右侧成绩':s.phase==='running'?(me&&me.status!=='running'?statusNames[me.status]:me?.fallen?'摔倒 · 计时继续，可继续控制':''):s.players.length?'加载策略，准备起跑':'加入房间，唤醒你的鸭子';
+function renderUI(s){renderPodium(s);renderRoomTabs(s.rooms);const me=s.players.find(p=>p.id===identity?.id);syncModelSpeed(me,s);$('count').textContent=`${s.players.length} / 3`;$('phase').textContent=({lobby:'等待准备',countdown:'发车倒计时',running:'比赛进行中',finished:'比赛结束'})[s.phase];$('clock').textContent=`${Math.floor(s.time/60).toString().padStart(2,'0')}:${(s.time%60).toFixed(2).padStart(5,'0')}`;$('host-panel').hidden=!identity||s.host!==identity.id;$('start').disabled=s.phase!=='lobby'||!s.players.every(p=>p.ready&&p.connected);$('reset').disabled=s.phase==='lobby';$('ready').disabled=s.phase!=='lobby'||!me?.model;$('builtin').disabled=s.phase!=='lobby';$('model-file').disabled=s.phase!=='lobby';$('ready').textContent=me?.ready?'已准备 · 取消准备':'准备比赛';$('myname').textContent=me?.name||'';$('model-label').textContent=me?.model||'选择 .onnx 文件，最大 32 MB';$('speed').textContent=(me?.speed||0).toFixed(2);$('distance').textContent=Math.max(0,me?.pos?.[0]||0).toFixed(2);$('performance').textContent=s.rtf<.85?`仿真负载高 ×${s.rtf.toFixed(2)}`:'实时仿真';$('announcement').textContent=s.phase==='countdown'?`${Math.ceil(s.countdown)} · 准备出发`:s.phase==='finished'?'本轮结束 · 查看右侧成绩':s.phase==='running'?(me&&me.status!=='running'?statusNames[me.status]:me?.fallen?'摔倒 · 计时继续，可继续控制':''):s.players.length?'加载策略，准备起跑':'加入房间，唤醒你的鸭子';
  renderRoster(s);
 }
 const roster=new Map();
@@ -103,7 +130,7 @@ function connect(){
  clearTimeout(reconnectTimer);
  if(!navigator.onLine)return;
  if(socket && (socket.readyState===0||socket.readyState===1))return;
- const ws=new WebSocket(`${location.protocol==='https:'?'wss':'ws'}://${location.host}/ws?format=packed-v2`);
+ const ws=new WebSocket(`${location.protocol==='https:'?'wss':'ws'}://${location.host}/ws?room=${encodeURIComponent(currentRoom)}&format=packed-v2`);
  socket=ws;poseStream.reset();ws.binaryType='arraybuffer';
  const opening=setTimeout(()=>{if(ws.readyState===0)ws.close()},10000);
  ws.onopen=()=>{
@@ -165,7 +192,7 @@ async function fetchGeometry(){
  if(geometry)return;
  if(geometryRequest)return geometryRequest;
  geometryRequest=(async()=>{
-  const r=await fetch('/api/geometry');
+  const r=await fetch('/api/'+roomQuery('geometry'));
   if(!r.ok)throw Error('机器人显示网格加载失败');
   const data=await r.json();if(!data.geoms)throw Error('机器人显示网格尚未就绪');originalMeshes=buildOriginalMeshes(data);geometry=data;
  })();
@@ -224,4 +251,4 @@ function animate(now){
  }
 
 }
-updatePanels();connect();requestAnimationFrame(animate);
+updateRoomChrome();updatePanels();connect();requestAnimationFrame(animate);

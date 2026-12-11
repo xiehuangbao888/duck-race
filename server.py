@@ -15,6 +15,8 @@ from records import RecordBook
 ROOT = Path(__file__).resolve().parent
 COLORS = ['#d7ff5f', '#5ad5ff', '#ff8aaf']
 MAX_PLAYERS = 3
+ROOMS = (('room-1', '1 号房间'), ('room-2', '2 号房间'))
+DEFAULT_ROOM = ROOMS[0][0]
 DT = .02
 IDLE_TIMEOUT = 300.
 
@@ -45,11 +47,15 @@ class Runner:
         self.conn.close()
 
 class Arena:
-    def __init__(self, runtime, data_dir=None):
+    def __init__(self, runtime, data_dir=None, *, record_book=None, room_id=DEFAULT_ROOM, room_name='1 号房间', rooms_summary=None, on_record=None):
         self.runtime = runtime
         self.data_dir = Path(data_dir) if data_dir is not None else ROOT/'data'
-        self.record_book = RecordBook(self.data_dir/'records.sqlite3')
+        self.record_book = record_book if record_book is not None else RecordBook(self.data_dir/'records.sqlite3')
         self.records = self.record_book.top()
+        self.room_id = room_id
+        self.room_name = room_name
+        self._rooms_summary = rooms_summary
+        self._on_record = on_record
         self.session_id = secrets.token_hex(16)
         self.players = {}
         self.host = None
@@ -71,13 +77,26 @@ class Arena:
             if secrets.compare_digest(p['token'], token):
                 return p
         raise web.HTTPUnauthorized(text='请先加入比赛')
+    def summary(self):
+        player_ws = {p['ws'] for p in self.players.values() if p['ws'] is not None}
+        spectators = max(0, len(self.sockets) - len(player_ws))
+        return {
+            'id': self.room_id,
+            'name': self.room_name,
+            'players': len(self.players),
+            'max_players': MAX_PLAYERS,
+            'spectators': spectators,
+            'phase': self.phase,
+        }
     def state(self):
         players = []
         for p in self.players.values():
             s = p.get('state', {})
             players.append({k:p[k] for k in ('id','name','lane','color','ready','model','status','finish','connected','max_speed','reverse_speed','speed_source')} | s)
         players.sort(key=lambda p: (0 if p['finish'] is not None else 1, p['finish'] if p['finish'] is not None else -p.get('pos',[0])[0]))
-        return {'type':'state', 'phase':self.phase, 'time':round(self.tick*DT,2), 'race':self.race,
+        return {'type':'state', 'room':self.room_id, 'room_name':self.room_name,
+                'rooms':self._rooms_summary() if self._rooms_summary else [self.summary()],
+                'phase':self.phase, 'time':round(self.tick*DT,2), 'race':self.race,
                 'countdown':max(0, self.countdown-time.monotonic()), 'host':self.host, 'players':players,
                 'rtf':round(self.rtf,2), 'distance':5, 'limit':60, 'records':self.records}
     async def broadcast(self):
@@ -320,6 +339,8 @@ class Arena:
                             self.record_book.add(f'{self.session_id}:{self.race}', p)
                             p['recorded'] = True
                             self.records = self.record_book.top()
+                            if self._on_record:
+                                self._on_record(self.records)
                     self.tick += 1
                     if self.tick >= 3000 or all(p['status'] != 'running' for p in self.players.values()):
                         for p in self.players.values():
@@ -342,33 +363,69 @@ class Arena:
 
 
 def make_app(runtime, data_dir=None):
-    arena = Arena(runtime, data_dir)
+    base_data = Path(data_dir) if data_dir is not None else ROOT/'data'
+    shared_records = RecordBook(base_data/'records.sqlite3')
+    rooms = {}
+    def rooms_summary():
+        return [r.summary() for r in rooms.values()]
+    def sync_records(top):
+        for r in rooms.values():
+            r.records = top
+    for rid, rname in ROOMS:
+        rooms[rid] = Arena(runtime, base_data, record_book=shared_records, room_id=rid, room_name=rname, rooms_summary=rooms_summary, on_record=sync_records)
+    def get_room(request):
+        rid = request.query.get('room') or DEFAULT_ROOM
+        room = rooms.get(rid)
+        if room is None:
+            raise web.HTTPNotFound(text='房间不存在')
+        return room
     app = web.Application(client_max_size=32*1024*1024)
-    app['arena'] = arena
-    async def index(request): return web.FileResponse(ROOT/'static/index.html')
+    app['arena'] = rooms[DEFAULT_ROOM]
+    app['rooms'] = rooms
+    async def index(request):
+        if request.query.get('room') in rooms:
+            return web.FileResponse(ROOT/'static/index.html')
+        return web.FileResponse(ROOT/'static/lobby.html')
+    async def room_page(request):
+        if request.match_info['room_id'] not in rooms:
+            raise web.HTTPNotFound(text='房间不存在')
+        return web.FileResponse(ROOT/'static/index.html')
     async def visual_geometry(request):
         return web.FileResponse(ROOT/"static/duck-lod-v1.json.gz", headers={
             "Content-Type":"application/json", "Content-Encoding":"gzip",
             "Cache-Control":"public, max-age=31536000, immutable"})
     async def geometry(request):
-        response = web.json_response(arena.geometry or {}, headers={'Cache-Control':'no-store'})
+        room = get_room(request)
+        geom = room.geometry or next((r.geometry for r in rooms.values() if r.geometry), None)
+        response = web.json_response(geom or {}, headers={'Cache-Control':'no-store'})
         response.enable_compression()
         return response
-    async def state(request): return web.json_response(arena.state())
+    async def state(request): return web.json_response(get_room(request).state())
+    async def list_rooms(request): return web.json_response({'rooms': rooms_summary(), 'records': rooms[DEFAULT_ROOM].records})
+    async def join(request): return await get_room(request).join(request)
+    async def model(request): return await get_room(request).model(request)
+    async def action(request): return await get_room(request).action(request)
+    async def websocket(request): return await get_room(request).websocket(request)
     async def lifecycle(app):
-        task = asyncio.create_task(arena.loop())
+        tasks = [asyncio.create_task(r.loop()) for r in rooms.values()]
         yield
-        task.cancel()
-        try: await task
-        except asyncio.CancelledError: pass
-        for p in arena.players.values():
-            if p['runner']: await asyncio.to_thread(p['runner'].close)
+        for task in tasks:
+            task.cancel()
+        for task in tasks:
+            try: await task
+            except asyncio.CancelledError: pass
+        for r in rooms.values():
+            for p in r.players.values():
+                if p['runner']: await asyncio.to_thread(p['runner'].close)
     async def shutdown(app):
-        await asyncio.gather(*(ws.close(code=1001, message=b'Server shutting down') for ws in tuple(arena.sockets)))
+        all_sockets = [ws for r in rooms.values() for ws in tuple(r.sockets)]
+        await asyncio.gather(*(ws.close(code=1001, message=b'Server shutting down') for ws in all_sockets))
     app.on_shutdown.append(shutdown)
     app.cleanup_ctx.append(lifecycle)
-    app.add_routes([web.get('/static/duck-lod-v1.json',visual_geometry),web.get('/',index), web.get('/api/state',state),web.get('/api/geometry',geometry),
-        web.post('/api/join',arena.join),web.post('/api/model',arena.model),web.post('/api/action',arena.action),web.get('/ws',arena.websocket)])
+    app.add_routes([web.get('/static/duck-lod-v1.json',visual_geometry),web.get('/',index), web.get('/room/{room_id}',room_page),
+        web.get('/api/rooms',list_rooms),
+        web.get('/api/state',state),web.get('/api/geometry',geometry),
+        web.post('/api/join',join),web.post('/api/model',model),web.post('/api/action',action),web.get('/ws',websocket)])
     app.router.add_static('/static',ROOT/'static')
     return app
 

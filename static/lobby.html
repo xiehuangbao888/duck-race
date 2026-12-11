@@ -1,0 +1,143 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DUCK / RACE · 比赛大厅</title>
+<link rel="stylesheet" href="/static/style.css?v=20261212-lobby1">
+</head>
+<body>
+<header>
+  <a class="brand" href="/">DUCK<span>/</span>RACE <small>MICRODUCK ARENA</small></a>
+  <div class="connection">
+    <i id="dot" class="online"></i>
+    <span id="lobby-status">实时同步中</span>
+    <button id="share" class="quiet">复制大厅链接</button>
+  </div>
+</header>
+<main class="lobby-main">
+  <section class="lobby-hero">
+    <span class="eyebrow">MULTI-ROOM LIVE SIMULATION · MUJOCO + BAM M6</span>
+    <h1>选择比赛房间</h1>
+    <p>两个独立赛道同时开放，每房最多 3 名选手同场竞速，不限观众围观。点击任意房间进入对应赛场页面。</p>
+  </section>
+
+  <section class="room-grid" aria-label="比赛房间列表">
+    <a class="room-card" href="/room/room-1" data-room="room-1">
+      <div class="room-card-head">
+        <div>
+          <span class="eyebrow">TRACK 01</span>
+          <h2>1 号房间</h2>
+        </div>
+        <span class="room-phase-badge" id="phase-room-1">等待中</span>
+      </div>
+      <div class="room-stats">
+        <div class="room-stat">
+          <span class="room-stat-label">比赛人数</span>
+          <strong id="players-room-1">0 / 3</strong>
+        </div>
+        <div class="room-stat">
+          <span class="room-stat-label">观看人数</span>
+          <strong id="spectators-room-1">0 人</strong>
+        </div>
+      </div>
+      <div class="room-card-foot">
+        <span class="room-desc">5 米直线赛 · 独立物理仿真与房主控制</span>
+        <span class="room-enter">进入房间 →</span>
+      </div>
+    </a>
+
+    <a class="room-card" href="/room/room-2" data-room="room-2">
+      <div class="room-card-head">
+        <div>
+          <span class="eyebrow">TRACK 02</span>
+          <h2>2 号房间</h2>
+        </div>
+        <span class="room-phase-badge" id="phase-room-2">等待中</span>
+      </div>
+      <div class="room-stats">
+        <div class="room-stat">
+          <span class="room-stat-label">比赛人数</span>
+          <strong id="players-room-2">0 / 3</strong>
+        </div>
+        <div class="room-stat">
+          <span class="room-stat-label">观看人数</span>
+          <strong id="spectators-room-2">0 人</strong>
+        </div>
+      </div>
+      <div class="room-card-foot">
+        <span class="room-desc">5 米直线赛 · 独立物理仿真与房主控制</span>
+        <span class="room-enter">进入房间 →</span>
+      </div>
+    </a>
+  </section>
+
+  <section class="podium lobby-podium" aria-labelledby="podium-title">
+    <div class="podium-heading">
+      <h2 id="podium-title">历史纪录榜 · TOP 3（全服共享）</h2>
+      <span id="podium-status">等待首个完赛纪录</span>
+    </div>
+    <div class="podium-grid">
+      <article class="podium-card gold"><span class="podium-rank">第 1 名</span><strong id="top-name-0">虚位以待</strong><div id="top-score-0" class="podium-score">—</div><span id="top-detail-0" class="podium-detail">暂无完赛纪录</span><div class="podium-track"><span id="top-progress-0"></span></div></article>
+      <article class="podium-card silver"><span class="podium-rank">第 2 名</span><strong id="top-name-1">虚位以待</strong><div id="top-score-1" class="podium-score">—</div><span id="top-detail-1" class="podium-detail">暂无完赛纪录</span><div class="podium-track"><span id="top-progress-1"></span></div></article>
+      <article class="podium-card bronze"><span class="podium-rank">第 3 名</span><strong id="top-name-2">虚位以待</strong><div id="top-score-2" class="podium-score">—</div><span id="top-detail-2" class="podium-detail">暂无完赛纪录</span><div class="podium-track"><span id="top-progress-2"></span></div></article>
+    </div>
+    <p class="podium-note">两个房间的有效 5 米完赛成绩均计入全服历史前三纪录榜。</p>
+  </section>
+</main>
+<div id="toast" role="status" hidden></div>
+<script>
+const $ = id => document.getElementById(id);
+const phaseNames = { lobby: '等待中', countdown: '发车倒计时', running: '比赛中', finished: '已结束' };
+let toastTimer;
+function toast(msg) {
+  $('toast').textContent = msg;
+  $('toast').hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { $('toast').hidden = true; }, 4000);
+}
+$('share').onclick = async () => {
+  try {
+    await navigator.clipboard.writeText(location.origin + '/');
+    toast('大厅链接已复制');
+  } catch {
+    toast('复制地址栏链接分享给朋友：' + location.origin + '/');
+  }
+};
+async function refreshRooms() {
+  try {
+    const r = await fetch('/api/rooms', { cache: 'no-store' });
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const data = await r.json();
+    $('dot').classList.add('online');
+    $('lobby-status').textContent = '实时同步中';
+    for (const rm of (data.rooms || [])) {
+      const pEl = $('players-' + rm.id);
+      const sEl = $('spectators-' + rm.id);
+      const phEl = $('phase-' + rm.id);
+      if (pEl) pEl.textContent = `${rm.players} / ${rm.max_players}`;
+      if (sEl) sEl.textContent = `${rm.spectators ?? 0} 人`;
+      if (phEl) {
+        phEl.textContent = phaseNames[rm.phase] || rm.phase;
+        phEl.classList.toggle('live', rm.phase === 'running' || rm.phase === 'countdown');
+      }
+    }
+    const records = data.records || [];
+    $('podium-status').textContent = records.length ? '历史最快完赛纪录 · 永久保存' : '等待首个完赛纪录';
+    for (let i = 0; i < 3; i++) {
+      const rec = records[i];
+      $('top-name-' + i).textContent = rec?.name || '虚位以待';
+      $('top-score-' + i).textContent = rec ? rec.finish.toFixed(2) + ' s' : '—';
+      $('top-detail-' + i).textContent = rec ? '5 米全程 · 完赛用时' : '暂无完赛纪录';
+      $('top-progress-' + i).style.width = rec ? '100%' : '0%';
+    }
+  } catch {
+    $('dot').classList.remove('online');
+    $('lobby-status').textContent = '连接波动 · 重试中';
+  }
+}
+refreshRooms();
+setInterval(refreshRooms, 2000);
+</script>
+</body>
+</html>
