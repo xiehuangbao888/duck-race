@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>DUCK / RACE · 比赛大厅</title>
-<link rel="stylesheet" href="/static/style.css?v=20261212-solo25">
+<link rel="stylesheet" href="/static/style.css?v=20261213-admin1">
 </head>
 <body>
 <header>
@@ -12,7 +12,10 @@
   <div class="connection">
     <i id="dot" class="online"></i>
     <span id="lobby-status">实时同步中</span>
-    <button id="share" class="quiet">复制大厅链接</button>
+    <span id="admin-badge" class="admin-pill" hidden>管理员已开启</span>
+    <button id="admin-btn" class="quiet" type="button">管理员权限</button>
+    <button id="admin-logout" class="quiet" type="button" hidden>退出管理</button>
+    <button id="share" class="quiet" type="button">复制大厅链接</button>
   </div>
 </header>
 <main class="lobby-main">
@@ -58,16 +61,79 @@
   </section>
 </main>
 <div id="toast" role="status" hidden></div>
+<div id="admin-modal" class="modal-backdrop" hidden>
+  <div class="modal-box" role="dialog" aria-modal="true" aria-labelledby="admin-modal-title">
+    <h3 id="admin-modal-title">管理员身份验证</h3>
+    <p class="hint">输入管理员密码后，可随意进入任意房间（含满员/比赛中房间）并踢出选手。</p>
+    <input id="admin-password" type="password" placeholder="请输入管理员密码" autocomplete="off">
+    <div class="modal-actions">
+      <button id="admin-cancel" class="secondary" type="button">取消</button>
+      <button id="admin-submit" class="primary" type="button">确认开启</button>
+    </div>
+  </div>
+</div>
 <script>
 const $ = id => document.getElementById(id);
 const phaseNames = { lobby: '等待中', countdown: '倒计时', running: '比赛中', finished: '已结束' };
 let latestRooms = [], toastTimer;
+let adminToken = sessionStorage.getItem('duck-admin-token') || '';
 function toast(msg) {
   $('toast').textContent = msg;
   $('toast').hidden = false;
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => { $('toast').hidden = true; }, 4000);
 }
+function updateAdminUI() {
+  const active = !!adminToken;
+  $('admin-badge').hidden = !active;
+  $('admin-logout').hidden = !active;
+  $('admin-btn').hidden = active;
+  if (latestRooms.length) renderRooms(latestRooms);
+}
+async function verifyAdmin() {
+  if (!adminToken) { updateAdminUI(); return; }
+  try {
+    const r = await fetch('/api/admin/verify', { headers: { 'X-Admin-Token': adminToken }, cache: 'no-store' });
+    if (!r.ok) { adminToken = ''; sessionStorage.removeItem('duck-admin-token'); }
+  } catch {}
+  updateAdminUI();
+}
+$('admin-btn').onclick = () => {
+  $('admin-password').value = '';
+  $('admin-modal').hidden = false;
+  $('admin-password').focus();
+};
+$('admin-cancel').onclick = () => { $('admin-modal').hidden = true; };
+$('admin-modal').onclick = e => { if (e.target === $('admin-modal')) $('admin-modal').hidden = true; };
+$('admin-submit').onclick = async () => {
+  const password = $('admin-password').value;
+  try {
+    const r = await fetch('/api/admin/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ password }),
+    });
+    if (!r.ok) throw new Error(await r.text());
+    const data = await r.json();
+    adminToken = data.admin_token;
+    sessionStorage.setItem('duck-admin-token', adminToken);
+    $('admin-modal').hidden = true;
+    updateAdminUI();
+    toast('已开启管理员权限，可进入任意房间踢出选手');
+  } catch (e) {
+    toast(e.message || '管理员验证失败');
+  }
+};
+$('admin-password').onkeydown = e => {
+  if (e.key === 'Enter') $('admin-submit').click();
+  if (e.key === 'Escape') $('admin-cancel').click();
+};
+$('admin-logout').onclick = () => {
+  adminToken = '';
+  sessionStorage.removeItem('duck-admin-token');
+  updateAdminUI();
+  toast('已退出管理员模式');
+};
 $('share').onclick = async () => {
   try {
     await navigator.clipboard.writeText(location.origin + '/');
@@ -91,6 +157,7 @@ function badgeText(rm) {
 }
 function renderRooms(rooms) {
   latestRooms = rooms;
+  const isAdmin = !!adminToken;
   const versus = rooms.filter(r => r.mode === 'versus');
   const solo = rooms.filter(r => r.mode === 'solo');
   const freeSolo = solo.filter(r => r.available).length;
@@ -99,10 +166,12 @@ function renderRooms(rooms) {
   $('quick-solo').disabled = freeSolo === 0;
 
   $('versus-grid').innerHTML = versus.map((rm, idx) => {
-    const tag = rm.available ? 'a' : 'div';
-    const href = rm.available ? `href="/room/${rm.id}"` : '';
-    const cls = `room-card${rm.available ? '' : ' full'}`;
+    const canEnter = rm.available || isAdmin;
+    const tag = canEnter ? 'a' : 'div';
+    const href = canEnter ? `href="/room/${rm.id}"` : '';
+    const cls = `room-card${canEnter ? '' : ' full'}${isAdmin && !rm.available ? ' admin-open' : ''}`;
     const live = rm.phase === 'running' || rm.phase === 'countdown';
+    const actionLabel = rm.available ? '进入房间 →' : isAdmin ? '管理进入 →' : '暂不可进';
     return `<${tag} class="${cls}" ${href}>
       <div class="room-card-head">
         <div><span class="eyebrow">VERSUS 0${idx + 1}</span><h3>${rm.name}</h3></div>
@@ -110,16 +179,18 @@ function renderRooms(rooms) {
       </div>
       <div class="room-versus-meta">
         <span>比赛人数 <strong>${rm.players} / ${rm.max_players}</strong></span>
-        <span class="room-enter">${rm.available ? '进入房间 →' : '暂不可进'}</span>
+        <span class="room-enter">${actionLabel}</span>
       </div>
     </${tag}>`;
   }).join('');
 
   $('solo-grid').innerHTML = solo.map(rm => {
-    const tag = rm.available ? 'a' : 'div';
-    const href = rm.available ? `href="/room/${rm.id}"` : '';
-    const cls = `solo-card${rm.available ? '' : ' full'}`;
+    const canEnter = rm.available || isAdmin;
+    const tag = canEnter ? 'a' : 'div';
+    const href = canEnter ? `href="/room/${rm.id}"` : '';
+    const cls = `solo-card${canEnter ? '' : ' full'}${isAdmin && !rm.available ? ' admin-open' : ''}`;
     const live = rm.phase === 'running' || rm.phase === 'countdown';
+    const actionLabel = rm.available ? '进入 →' : isAdmin ? '管理 →' : '已满';
     return `<${tag} class="${cls}" ${href}>
       <div class="solo-card-top">
         <strong>${rm.name}</strong>
@@ -127,7 +198,7 @@ function renderRooms(rooms) {
       </div>
       <div class="solo-card-foot">
         <span>${rm.players} / ${rm.max_players}</span>
-        <span class="solo-action">${rm.available ? '进入 →' : '已满'}</span>
+        <span class="solo-action">${actionLabel}</span>
       </div>
     </${tag}>`;
   }).join('');
@@ -154,6 +225,7 @@ async function refreshRooms() {
     $('lobby-status').textContent = '连接波动 · 重试中';
   }
 }
+verifyAdmin();
 refreshRooms();
 setInterval(refreshRooms, 2000);
 </script>

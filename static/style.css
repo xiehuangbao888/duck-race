@@ -60,6 +60,16 @@
 .full-notice{padding:16px;margin-bottom:14px;background:#251b18;border:1px solid #6b453c;border-radius:10px}
 .full-notice p{margin:0 0 12px;color:#ffd2c7;font-size:13px}
 .btn-link{display:block;text-align:center;text-decoration:none;padding:10px 15px;border-radius:8px;border:1px solid var(--lime)}
+.admin-pill{padding:5px 10px;border-radius:999px;background:rgba(215,255,95,.15);border:1px solid var(--lime);color:var(--lime);font-size:12px;font-weight:700;white-space:nowrap}
+.admin-bar{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:10px 12px;margin-bottom:14px;border-radius:10px;background:rgba(215,255,95,.12);border:1px solid var(--lime);color:var(--lime);font-size:12px;font-weight:700}
+.admin-bar button{padding:4px 9px;font-size:12px;border-color:rgba(215,255,95,.5);color:var(--lime)}
+.room-card.admin-open,.solo-card.admin-open{border-color:#7d9840;background:#1b2418}
+.modal-backdrop{position:fixed;inset:0;z-index:40;display:grid;place-items:center;background:rgba(0,0,0,.68);padding:16px}
+.modal-box{width:min(380px,100%);background:#172016;border:1px solid #44533e;border-radius:14px;padding:22px}
+.modal-box h3{margin:0 0 8px;font-size:18px}
+.modal-box input{width:100%;margin:12px 0 16px;padding:11px 12px;background:#0e140d;border:1px solid var(--border);border-radius:8px;color:#fff}
+.modal-actions{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.modal-actions button{margin:0}
 .lobby-podium{margin-top:8px}
 @media(max-width:1024px){.solo-grid{grid-template-columns:repeat(3,minmax(0,1fr))}}
 @media(max-width:760px){.lobby-main{padding:24px 14px 40px}.lobby-actions{align-items:flex-start;width:100%}.lobby-actions .primary{width:100%}.room-grid{grid-template-columns:1fr}.solo-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}

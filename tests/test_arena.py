@@ -343,5 +343,22 @@ class ArenaTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.client.get('/room/solo-1')).status, 200)
         self.assertEqual((await self.client.get('/room/solo-25')).status, 200)
         self.assertEqual((await self.client.get('/room/solo-26')).status, 404)
+        # Admin login, unrestricted room WS entry, and kicking any player.
+        self.assertEqual((await self.client.post('/api/admin/login', json={'password': 'wrong'})).status, 403)
+        admin_resp = await self.client.post('/api/admin/login', json={'password': '666666'})
+        self.assertEqual(admin_resp.status, 200)
+        admin_token = (await admin_resp.json())['admin_token']
+        self.assertEqual((await self.client.get('/api/admin/verify', headers={'X-Admin-Token': admin_token})).status, 200)
+        # Admin can connect via WS even to a full solo room without joining.
+        async with self.client.ws_connect(f'/ws?room=solo-1&admin_token={admin_token}') as admin_ws:
+            msg = await admin_ws.receive_json(timeout=2)
+            self.assertEqual(msg['room'], 'solo-1')
+            self.assertEqual(len(msg['players']), 1)
+        # Non-admin kick is forbidden; admin can kick the solo player out.
+        self.assertEqual((await self.client.post('/api/admin/kick?room=solo-1', json={'id': s_player['id']})).status, 403)
+        kick_resp = await self.client.post('/api/admin/kick?room=solo-1', headers={'X-Admin-Token': admin_token}, json={'id': s_player['id']})
+        self.assertEqual(kick_resp.status, 200)
+        s_after = await (await self.client.get('/api/state?room=solo-1')).json()
+        self.assertEqual(s_after['players'], [])
 
 if __name__=='__main__': unittest.main()

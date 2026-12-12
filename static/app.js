@@ -21,19 +21,36 @@ function resolveRoom(){
 }
 function identityKey(room){return 'duck-player:'+room}
 function loadIdentity(room){const stored=sessionStorage.getItem(identityKey(room))||(room==='room-1'?sessionStorage.getItem('duck-player'):null);return JSON.parse(stored||'null')}
-let currentRoom=resolveRoom(), currentMeta=roomInfo(currentRoom), identity=loadIdentity(currentRoom), state=null, socket, view='follow', geometry=null;
+let currentRoom=resolveRoom(), currentMeta=roomInfo(currentRoom), identity=loadIdentity(currentRoom), adminToken=sessionStorage.getItem('duck-admin-token')||'', state=null, socket, view='follow', geometry=null;
 const laneY=lane=>currentMeta.solo?0:(lane-1)*1.1;
 const ducks=new Map(), keys=new Set(); let toastTimer;
 function toast(message){$('toast').textContent=message;$('toast').hidden=false;clearTimeout(toastTimer);toastTimer=setTimeout(()=>$('toast').hidden=true,5000)}
 function roomQuery(path){return path+(path.includes('?')?'&':'?')+'room='+encodeURIComponent(currentRoom)}
 async function api(path,body,headers={}){const r=await fetch('/api/'+roomQuery(path),{method:'POST',headers:{...(identity?{'Authorization':'Bearer '+identity.token}:{}),...(body instanceof ArrayBuffer?{}:{'Content-Type':'application/json'}),...headers},body:body instanceof ArrayBuffer?body:JSON.stringify(body)});if(!r.ok)throw Error(await r.text());return r.json()}
+async function adminKick(playerId){const r=await fetch('/api/'+roomQuery('admin/kick'),{method:'POST',headers:{'Content-Type':'application/json','X-Admin-Token':adminToken},body:JSON.stringify({id:playerId})});if(!r.ok)throw Error(await r.text());return r.json()}
 function handle(fn){return async()=>{try{await fn()}catch(e){toast(e.message)}}}
 function disconnect(){clearTimeout(reconnectTimer);const prev=socket;socket=null;if(prev)prev.close();$('dot').classList.remove('online');$('connection').textContent='加入房间后连接';}
-function saveIdentity(value){identity=value;if(value)sessionStorage.setItem(identityKey(currentRoom),JSON.stringify(value));else{sessionStorage.removeItem(identityKey(currentRoom));if(currentRoom==='room-1')sessionStorage.removeItem('duck-player');disconnect()}updatePanels();updatePlayback()}
+function saveIdentity(value){identity=value;if(value)sessionStorage.setItem(identityKey(currentRoom),JSON.stringify(value));else{sessionStorage.removeItem(identityKey(currentRoom));if(currentRoom==='room-1')sessionStorage.removeItem('duck-player');if(!adminToken)disconnect()}updatePanels();updatePlayback()}
+function updateAdminBar(){$('admin-bar').hidden=!adminToken}
+async function verifyAdmin(){
+ if(!adminToken){updateAdminBar();return}
+ try{
+  const r=await fetch('/api/admin/verify',{headers:{'X-Admin-Token':adminToken},cache:'no-store'});
+  if(!r.ok){adminToken='';sessionStorage.removeItem('duck-admin-token')}
+ }catch{}
+ updateAdminBar();
+}
+$('admin-exit').onclick=()=>{
+ adminToken='';sessionStorage.removeItem('duck-admin-token');updateAdminBar();
+ if(!identity){disconnect();pollPreJoinState()}
+ if(state)renderUI(state);
+ toast('已退出管理员模式');
+};
 function updatePanels(){
- const blocked=!identity&&state&&(state.phase!=='lobby'||state.players.length>=(state.max_players||currentMeta.max));
+ const full=state&&(state.phase!=='lobby'||state.players.length>=(state.max_players||currentMeta.max));
+ const blocked=!identity&&!adminToken&&full;
  $('full-panel').hidden=!blocked;
- $('join-panel').hidden=!!identity||blocked;
+ $('join-panel').hidden=!!identity||full;
  $('player-panel').hidden=!identity;
 }
 function updateRoomChrome(){
@@ -95,14 +112,14 @@ function renderRoster(s){
   if(!r){
    const node=(tag,cls)=>{const n=document.createElement(tag);n.className=cls;return n};
    r={row:node('div','player'),rank:node('span','rank'),avatar:node('span','avatar'),info:node('div','player-info'),name:node('div','player-name'),sub:node('div','player-status'),score:node('div','player-score'),value:node('span',''),label:node('small',''),kick:node('button','kick')};
-   r.avatar.textContent='D';r.kick.textContent='踢出';r.kick.onclick=handle(async()=>{await api('action',{op:'kick',id:p.id});toast('已踢出该玩家')});r.info.append(r.name,r.sub);r.score.append(r.value,r.label);r.row.append(r.rank,r.avatar,r.info,r.score,r.kick);roster.set(p.id,r);
+   r.avatar.textContent='D';r.kick.textContent='踢出';r.kick.onclick=handle(async()=>{if(adminToken)await adminKick(p.id);else await api('action',{op:'kick',id:p.id});toast('已踢出该玩家')});r.info.append(r.name,r.sub);r.score.append(r.value,r.label);r.row.append(r.rank,r.avatar,r.info,r.score,r.kick);roster.set(p.id,r);
   }
   const put=(node,text)=>{if(node.textContent!==text)node.textContent=text};
   put(r.rank,String(i+1));r.avatar.style.background=p.color;
   put(r.name,p.name+(p.id===s.host?' · 房主':'')+(p.id===identity?.id?' · 你':''));
   put(r.sub,!p.connected?'已断线':s.phase==='lobby'?(p.ready?'已准备':p.model?'模型已加载':'待加载模型'):p.status==='running'&&p.fallen?'摔倒 · 继续比赛':statusNames[p.status]);
   put(r.value,p.finish!==null?p.finish.toFixed(2)+' s':Math.max(0,p.pos?.[0]||0).toFixed(2)+' m');put(r.label,`赛道 ${p.lane+1}`);
-  r.kick.hidden=!(identity?.id===s.host&&p.id!==s.host);
+  r.kick.hidden=!(adminToken||(identity?.id===s.host&&p.id!==s.host));
   if(board.children[i]!==r.row)board.insertBefore(r.row,board.children[i]||null);
  });
 }
@@ -129,7 +146,7 @@ const poseStream=new PoseStream(data=>{attempt=0;renderState(data)},{failed:()=>
 const controlGate=new ControlGate();
 let reconnectTimer=null,attempt=0,lastReceived=0,lastPing=0,pendingPing=null,rtt=null;
 async function pollPreJoinState(){
- if(identity)return;
+ if(identity||adminToken)return;
  try{
   const r=await fetch('/api/'+roomQuery('state'),{cache:'no-store'});
   if(!r.ok)return;
@@ -141,10 +158,13 @@ async function pollPreJoinState(){
 }
 function connect(){
  clearTimeout(reconnectTimer);
- if(!identity?.token){pollPreJoinState();return}
+ if(!identity?.token&&!adminToken){pollPreJoinState();return}
  if(!navigator.onLine)return;
  if(socket && (socket.readyState===0||socket.readyState===1))return;
- const ws=new WebSocket(`${location.protocol==='https:'?'wss':'ws'}://${location.host}/ws?room=${encodeURIComponent(currentRoom)}&token=${encodeURIComponent(identity.token)}&format=packed-v2`);
+ const qs=new URLSearchParams({room:currentRoom,format:'packed-v2'});
+ if(identity?.token)qs.set('token',identity.token);
+ if(adminToken)qs.set('admin_token',adminToken);
+ const ws=new WebSocket(`${location.protocol==='https:'?'wss':'ws'}://${location.host}/ws?${qs}`);
  socket=ws;poseStream.reset();ws.binaryType='arraybuffer';
  const opening=setTimeout(()=>{if(ws.readyState===0)ws.close()},10000);
  ws.onopen=()=>{
@@ -172,7 +192,7 @@ function connect(){
   }
   $('connection').textContent=navigator.onLine?'断线重连中':'网络已断开';$('dot').classList.remove('online');
   $('podium-status').textContent='连接中断 · 显示最后收到的成绩';podiumKey='';keys.clear();controlGate.reset();
-  if(navigator.onLine&&identity?.token)reconnectTimer=setTimeout(connect,reconnectDelay(attempt++));
+  if(navigator.onLine&&(identity?.token||adminToken))reconnectTimer=setTimeout(connect,reconnectDelay(attempt++));
  };
 }
 window.addEventListener('online',()=>{attempt=0;connect()});
@@ -270,4 +290,4 @@ function animate(now){
 
 }
 setInterval(pollPreJoinState,3000);
-updateRoomChrome();updatePanels();connect();requestAnimationFrame(animate);
+updateRoomChrome();verifyAdmin().then(()=>{updatePanels();connect()});requestAnimationFrame(animate);

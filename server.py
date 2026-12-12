@@ -3,6 +3,7 @@ import asyncio
 import json
 import math
 import multiprocessing as mp
+import os
 import secrets
 import time
 from pathlib import Path
@@ -22,6 +23,7 @@ ROOMS = (
     *tuple((f'solo-{i}', f'单人房 {i:02d}', 1, 'solo') for i in range(1, SOLO_ROOM_COUNT + 1)),
 )
 DEFAULT_ROOM = ROOMS[0][0]
+ADMIN_PASSWORD = os.environ.get('DUCK_ADMIN_PASSWORD', '666666')
 DT = .02
 IDLE_TIMEOUT = 300.
 
@@ -250,7 +252,7 @@ class Arena:
         (self.data_dir/f'{p["id"]}.onnx').unlink(missing_ok=True)
         if p['id'] == self.host: self.host = next(iter(self.players), None)
         if not self.players: self.phase = 'lobby'
-    async def websocket(self, request):
+    async def websocket(self, request, *, is_admin=False):
         origin = request.headers.get('Origin')
         # HTTPS may terminate at the tunnel while its origin hop uses HTTP.
         # Keep the exact host/port check; never trust arbitrary forwarded hosts.
@@ -258,20 +260,24 @@ class Arena:
         if origin and origin not in allowed_origins:
             raise web.HTTPForbidden(text='不允许跨站连接')
         token = request.query.get('token', '')
-        if not token:
+        p = None
+        if token:
+            p = next((q for q in self.players.values() if secrets.compare_digest(q['token'], token)), None)
+            if not p and not is_admin:
+                raise web.HTTPUnauthorized(text='身份已失效，请重新加入房间')
+        elif not is_admin:
             raise web.HTTPForbidden(text='本服暂不支持观战，请先加入房间')
-        p = next((q for q in self.players.values() if secrets.compare_digest(q['token'], token)), None)
-        if not p:
-            raise web.HTTPUnauthorized(text='身份已失效，请重新加入房间')
         ws = web.WebSocketResponse(heartbeat=10, max_msg_size=2048)
         await ws.prepare(request)
-        old = p['ws']
-        p.update(ws=ws, connected=True)
-        if old is not None and old is not ws:
-            await old.close()
+        if p is not None:
+            old = p['ws']
+            p.update(ws=ws, connected=True)
+            if old is not None and old is not ws:
+                await old.close()
         self.sockets.add(ws)
         queue = asyncio.Queue(maxsize=1)
         self.outboxes[ws] = (queue, {"packed-v1":1,"packed-v2":2}.get(request.query.get("format"),0))
+        self._wake.set()
         sender = asyncio.create_task(self.send_states(ws, queue))
         try:
             async for msg in ws:
@@ -391,6 +397,10 @@ def make_app(runtime, data_dir=None):
             r.records = top
     for rid, rname, max_p, mode in ROOMS:
         rooms[rid] = Arena(runtime, base_data, record_book=shared_records, room_id=rid, room_name=rname, max_players=max_p, mode=mode, on_record=sync_records)
+    admin_tokens = set()
+    def is_admin(request):
+        token = request.headers.get('X-Admin-Token') or request.query.get('admin_token') or ''
+        return bool(token) and any(secrets.compare_digest(t, token) for t in tuple(admin_tokens))
     def get_room(request):
         rid = request.query.get('room') or DEFAULT_ROOM
         room = rooms.get(rid)
@@ -400,6 +410,33 @@ def make_app(runtime, data_dir=None):
     app = web.Application(client_max_size=32*1024*1024)
     app['arena'] = rooms[DEFAULT_ROOM]
     app['rooms'] = rooms
+    async def admin_login(request):
+        data = await request.json()
+        if not isinstance(data, dict):
+            raise web.HTTPBadRequest(text='请求需要 JSON 对象')
+        password = str(data.get('password', ''))
+        if not secrets.compare_digest(password, ADMIN_PASSWORD):
+            raise web.HTTPForbidden(text='管理员密码错误')
+        token = secrets.token_urlsafe(24)
+        admin_tokens.add(token)
+        return web.json_response({'ok': True, 'admin_token': token})
+    async def admin_verify(request):
+        if not is_admin(request):
+            raise web.HTTPUnauthorized(text='管理员会话已失效')
+        return web.json_response({'ok': True, 'admin': True})
+    async def admin_kick(request):
+        if not is_admin(request):
+            raise web.HTTPForbidden(text='需要管理员权限')
+        room = get_room(request)
+        data = await request.json()
+        if not isinstance(data, dict) or not isinstance(data.get('id'), str):
+            raise web.HTTPBadRequest(text='请选择要踢出的玩家')
+        async with room.lock:
+            target = room.players.get(data['id'])
+            if target is None:
+                raise web.HTTPNotFound(text='该玩家已离开')
+            await room.remove(target, kicked=True)
+        return web.json_response({'ok': True})
     async def index(request):
         if request.query.get('room') in rooms:
             return web.FileResponse(ROOT/'static/index.html')
@@ -423,7 +460,7 @@ def make_app(runtime, data_dir=None):
     async def join(request): return await get_room(request).join(request)
     async def model(request): return await get_room(request).model(request)
     async def action(request): return await get_room(request).action(request)
-    async def websocket(request): return await get_room(request).websocket(request)
+    async def websocket(request): return await get_room(request).websocket(request, is_admin=is_admin(request))
     async def lifecycle(app):
         tasks = [asyncio.create_task(r.loop()) for r in rooms.values()]
         yield
@@ -442,6 +479,7 @@ def make_app(runtime, data_dir=None):
     app.cleanup_ctx.append(lifecycle)
     app.add_routes([web.get('/static/duck-lod-v1.json',visual_geometry),web.get('/',index), web.get('/room/{room_id}',room_page),
         web.get('/api/rooms',list_rooms),
+        web.post('/api/admin/login',admin_login), web.get('/api/admin/verify',admin_verify), web.post('/api/admin/kick',admin_kick),
         web.get('/api/state',state),web.get('/api/geometry',geometry),
         web.post('/api/join',join),web.post('/api/model',model),web.post('/api/action',action),web.get('/ws',websocket)])
     app.router.add_static('/static',ROOT/'static')
