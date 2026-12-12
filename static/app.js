@@ -6,8 +6,14 @@ import {decodeState} from '/static/wire.mjs?v=20261202-quat2';
 import {PoseStream} from '/static/pose-stream.mjs?v=20261202-quat2';
 const elements=new Map();
 const $=id=>{if(!elements.has(id))elements.set(id,document.getElementById(id));return elements.get(id)};
-const VALID_ROOMS=['room-1','room-2'];
-const ROOM_META={'room-1':{name:'1 号房间',track:'TRACK 01'},'room-2':{name:'2 号房间',track:'TRACK 02'}};
+const VALID_ROOMS=['room-1','room-2',...Array.from({length:25},(_,i)=>`solo-${i+1}`)];
+function roomInfo(id){
+ if(id==='room-1')return {name:'3 人对战房 1',track:'VERSUS 01',max:3,solo:false};
+ if(id==='room-2')return {name:'3 人对战房 2',track:'VERSUS 02',max:3,solo:false};
+ const m=id.match(/^solo-(\d+)$/);
+ const n=m?m[1].padStart(2,'0'):'01';
+ return {name:`单人房 ${n}`,track:`SOLO ${n}`,max:1,solo:true};
+}
 function resolveRoom(){
  const m=location.pathname.match(/^\/room\/([^/]+)/);
  const r=(m&&m[1])||new URLSearchParams(location.search).get('room');
@@ -15,38 +21,34 @@ function resolveRoom(){
 }
 function identityKey(room){return 'duck-player:'+room}
 function loadIdentity(room){const stored=sessionStorage.getItem(identityKey(room))||(room==='room-1'?sessionStorage.getItem('duck-player'):null);return JSON.parse(stored||'null')}
-let currentRoom=resolveRoom(), identity=loadIdentity(currentRoom), state=null, socket, view='follow', geometry=null;
+let currentRoom=resolveRoom(), currentMeta=roomInfo(currentRoom), identity=loadIdentity(currentRoom), state=null, socket, view='follow', geometry=null;
+const laneY=lane=>currentMeta.solo?0:(lane-1)*1.1;
 const ducks=new Map(), keys=new Set(); let toastTimer;
 function toast(message){$('toast').textContent=message;$('toast').hidden=false;clearTimeout(toastTimer);toastTimer=setTimeout(()=>$('toast').hidden=true,5000)}
 function roomQuery(path){return path+(path.includes('?')?'&':'?')+'room='+encodeURIComponent(currentRoom)}
 async function api(path,body,headers={}){const r=await fetch('/api/'+roomQuery(path),{method:'POST',headers:{...(identity?{'Authorization':'Bearer '+identity.token}:{}),...(body instanceof ArrayBuffer?{}:{'Content-Type':'application/json'}),...headers},body:body instanceof ArrayBuffer?body:JSON.stringify(body)});if(!r.ok)throw Error(await r.text());return r.json()}
 function handle(fn){return async()=>{try{await fn()}catch(e){toast(e.message)}}}
-function saveIdentity(value){identity=value;if(value)sessionStorage.setItem(identityKey(currentRoom),JSON.stringify(value));else{sessionStorage.removeItem(identityKey(currentRoom));if(currentRoom==='room-1')sessionStorage.removeItem('duck-player')}updatePanels();updatePlayback()}
-function updatePanels(){ $('join-panel').hidden=!!identity;$('player-panel').hidden=!identity; }
+function disconnect(){clearTimeout(reconnectTimer);const prev=socket;socket=null;if(prev)prev.close();$('dot').classList.remove('online');$('connection').textContent='加入房间后连接';}
+function saveIdentity(value){identity=value;if(value)sessionStorage.setItem(identityKey(currentRoom),JSON.stringify(value));else{sessionStorage.removeItem(identityKey(currentRoom));if(currentRoom==='room-1')sessionStorage.removeItem('duck-player');disconnect()}updatePanels();updatePlayback()}
+function updatePanels(){
+ const blocked=!identity&&state&&(state.phase!=='lobby'||state.players.length>=(state.max_players||currentMeta.max));
+ $('full-panel').hidden=!blocked;
+ $('join-panel').hidden=!!identity||blocked;
+ $('player-panel').hidden=!identity;
+}
 function updateRoomChrome(){
- const meta=ROOM_META[currentRoom]||ROOM_META['room-1'];
- $('room-title').textContent=meta.name;
- $('track-room').textContent=meta.track;
- document.title=`DUCK / RACE · ${meta.name}`;
- document.querySelectorAll('.room-tab').forEach(link=>{
-  link.classList.toggle('active',link.dataset.room===currentRoom);
- });
+ $('room-title').textContent=currentMeta.name;
+ $('track-room').textContent=currentMeta.track;
+ $('count').textContent=`0 / ${currentMeta.max}`;
+ document.title=`DUCK / RACE · ${currentMeta.name}`;
 }
-function renderRoomTabs(rooms){
- if(!Array.isArray(rooms))return;
- for(const rm of rooms){
-  const el=$('room-meta-'+rm.id);
-  if(el)el.textContent=`赛 ${rm.players}/${rm.max_players} · 看 ${rm.spectators??0}`;
-  if(rm.id===currentRoom&&$('spectator-count'))$('spectator-count').textContent=String(rm.spectators??0);
- }
-}
-$('join').onclick=handle(async()=>{saveIdentity(await api('join',{name:$('nickname').value}));socket?.send(JSON.stringify({type:'auth',token:identity.token}));});
+$('join').onclick=handle(async()=>{saveIdentity(await api('join',{name:$('nickname').value}));connect();});
 $('nickname').onkeydown=e=>{if(e.key==='Enter')$('join').click()};
-$('leave').onclick=handle(async()=>{await api('action',{op:'leave'});saveIdentity(null)});
+$('leave').onclick=handle(async()=>{await api('action',{op:'leave'});saveIdentity(null);pollPreJoinState()});
 async function loadModel(builtin){if(!identity)return;const file=$('model-file').files[0];if(!builtin&&(!file||file.size>32*1024*1024))throw Error('请选择不超过 32 MB 的 ONNX 文件');$('model-status').textContent='正在检查模型并建立仿真，请稍候…';$('builtin').disabled=true;$('ready').disabled=true;try{await api('model'+(builtin?'?builtin=1':''),builtin?{}:await file.arrayBuffer(),builtin?{}:{'X-Policy-Contract':'microduck-61-v1','X-Model-Name-Encoded':encodeURIComponent('自训 / '+file.name)});await fetchGeometry();toast('模型已就绪，可以准备比赛')}finally{$('builtin').disabled=false;$('model-status').textContent='请查看选手列表中的模型状态'}}
 $('builtin').onclick=handle(()=>loadModel(true));$('model-file').onchange=handle(async()=>{try{await loadModel(false)}finally{$('model-file').value=''}});
 for(const op of ['ready','start','reset'])$(op).onclick=handle(()=>api('action',{op}));
-$('share').onclick=handle(async()=>{const url=`${location.origin}/room/${currentRoom}`;try{await navigator.clipboard.writeText(url);toast(`已复制${ROOM_META[currentRoom].name}邀请链接`)}catch{toast('将网址发送给朋友：'+url)}});
+$('share').onclick=handle(async()=>{const url=`${location.origin}/room/${currentRoom}`;try{await navigator.clipboard.writeText(url);toast(`已复制${currentMeta.name}邀请链接`)}catch{toast('将网址发送给朋友：'+url)}});
 let speedKey='',reverseSpeedKey='';
 $('save-model-speed').onclick=handle(async()=>{await api('action',{op:'speed',max_speed:Number($('model-max-speed').value)});toast('最大指令速度已更新')});
 $('save-reverse-speed').onclick=handle(async()=>{await api('action',{op:'reverse_speed',reverse_speed:Number($('reverse-speed').value)});toast('后退速度已更新，需重新准备比赛')});
@@ -79,7 +81,7 @@ function renderPodium(s){
   $('top-progress-'+i).style.width=record?'100%':'0%';
  }
 }
-function renderUI(s){renderPodium(s);renderRoomTabs(s.rooms);const me=s.players.find(p=>p.id===identity?.id);syncModelSpeed(me,s);$('count').textContent=`${s.players.length} / 3`;$('phase').textContent=({lobby:'等待准备',countdown:'发车倒计时',running:'比赛进行中',finished:'比赛结束'})[s.phase];$('clock').textContent=`${Math.floor(s.time/60).toString().padStart(2,'0')}:${(s.time%60).toFixed(2).padStart(5,'0')}`;$('host-panel').hidden=!identity||s.host!==identity.id;$('start').disabled=s.phase!=='lobby'||!s.players.every(p=>p.ready&&p.connected);$('reset').disabled=s.phase==='lobby';$('ready').disabled=s.phase!=='lobby'||!me?.model;$('builtin').disabled=s.phase!=='lobby';$('model-file').disabled=s.phase!=='lobby';$('ready').textContent=me?.ready?'已准备 · 取消准备':'准备比赛';$('myname').textContent=me?.name||'';$('model-label').textContent=me?.model||'选择 .onnx 文件，最大 32 MB';$('speed').textContent=(me?.speed||0).toFixed(2);$('distance').textContent=Math.max(0,me?.pos?.[0]||0).toFixed(2);$('performance').textContent=s.rtf<.85?`仿真负载高 ×${s.rtf.toFixed(2)}`:'实时仿真';$('announcement').textContent=s.phase==='countdown'?`${Math.ceil(s.countdown)} · 准备出发`:s.phase==='finished'?'本轮结束 · 查看右侧成绩':s.phase==='running'?(me&&me.status!=='running'?statusNames[me.status]:me?.fallen?'摔倒 · 计时继续，可继续控制':''):s.players.length?'加载策略，准备起跑':'加入房间，唤醒你的鸭子';
+function renderUI(s){renderPodium(s);updatePanels();const maxP=s.max_players||currentMeta.max;const me=s.players.find(p=>p.id===identity?.id);syncModelSpeed(me,s);$('count').textContent=`${s.players.length} / ${maxP}`;$('phase').textContent=({lobby:'等待准备',countdown:'发车倒计时',running:'比赛进行中',finished:'比赛结束'})[s.phase];$('clock').textContent=`${Math.floor(s.time/60).toString().padStart(2,'0')}:${(s.time%60).toFixed(2).padStart(5,'0')}`;$('host-panel').hidden=!identity||s.host!==identity.id;$('start').disabled=s.phase!=='lobby'||!s.players.every(p=>p.ready&&p.connected);$('reset').disabled=s.phase==='lobby';$('ready').disabled=s.phase!=='lobby'||!me?.model;$('builtin').disabled=s.phase!=='lobby';$('model-file').disabled=s.phase!=='lobby';$('ready').textContent=me?.ready?'已准备 · 取消准备':'准备比赛';$('myname').textContent=me?.name||'';$('model-label').textContent=me?.model||'选择 .onnx 文件，最大 32 MB';$('speed').textContent=(me?.speed||0).toFixed(2);$('distance').textContent=Math.max(0,me?.pos?.[0]||0).toFixed(2);$('performance').textContent=s.rtf<.85?`仿真负载高 ×${s.rtf.toFixed(2)}`:'实时仿真';$('announcement').textContent=s.phase==='countdown'?`${Math.ceil(s.countdown)} · 准备出发`:s.phase==='finished'?'本轮结束 · 查看右侧成绩':s.phase==='running'?(me&&me.status!=='running'?statusNames[me.status]:me?.fallen?'摔倒 · 计时继续，可继续控制':''):s.players.length?'加载策略，准备起跑':'加入房间，唤醒你的鸭子';
  renderRoster(s);
 }
 const roster=new Map();
@@ -126,18 +128,29 @@ function renderState(s){
 const poseStream=new PoseStream(data=>{attempt=0;renderState(data)},{failed:()=>{socket?.close();toast('画面处理线程已恢复为兼容模式，正在重新同步')}});
 const controlGate=new ControlGate();
 let reconnectTimer=null,attempt=0,lastReceived=0,lastPing=0,pendingPing=null,rtt=null;
+async function pollPreJoinState(){
+ if(identity)return;
+ try{
+  const r=await fetch('/api/'+roomQuery('state'),{cache:'no-store'});
+  if(!r.ok)return;
+  const s=await r.json();
+  state=s;renderUI(s);
+  const blocked=s.phase!=='lobby'||s.players.length>=(s.max_players||currentMeta.max);
+  $('connection').textContent=blocked?'房间已满 · 不支持观战':'加入房间后连接';
+ }catch{}
+}
 function connect(){
  clearTimeout(reconnectTimer);
+ if(!identity?.token){pollPreJoinState();return}
  if(!navigator.onLine)return;
  if(socket && (socket.readyState===0||socket.readyState===1))return;
- const ws=new WebSocket(`${location.protocol==='https:'?'wss':'ws'}://${location.host}/ws?room=${encodeURIComponent(currentRoom)}&format=packed-v2`);
+ const ws=new WebSocket(`${location.protocol==='https:'?'wss':'ws'}://${location.host}/ws?room=${encodeURIComponent(currentRoom)}&token=${encodeURIComponent(identity.token)}&format=packed-v2`);
  socket=ws;poseStream.reset();ws.binaryType='arraybuffer';
  const opening=setTimeout(()=>{if(ws.readyState===0)ws.close()},10000);
  ws.onopen=()=>{
   clearTimeout(opening);lastReceived=performance.now();lastPing=0;pendingPing=null;rtt=null;controlGate.reset();
   for(const duck of ducks.values())duck.buffer.clear();
   $('connection').textContent='正在同步比赛';$('dot').classList.add('online');
-  if(identity)ws.send(JSON.stringify({type:'auth',token:identity.token}));
  };
  ws.onmessage=e=>{
   if(socket!==ws)return;
@@ -146,15 +159,20 @@ function connect(){
   const data=decodeState(e.data);
   if(data.type==='state'){poseStream.push(e.data,now)}
   else if(data.type==='pong'&&data.id===pendingPing){rtt=now-pendingPing;pendingPing=null}
-  else if(data.type==='error'){toast(data.message);saveIdentity(null)}
+  else if(data.type==='error'){toast(data.message);saveIdentity(null);pollPreJoinState()}
  };
  ws.onclose=e=>{
-  clearTimeout(opening);if(socket!==ws)return;poseStream.reset();updatePlayback(false);
-  if(e.code===4002){saveIdentity(null);toast('连续 5 分钟无运动操作，已自动退出房间，可继续观战')}
-  if(e.code===4001){saveIdentity(null);toast('你已被房主踢出比赛，现可继续观战')}
+  clearTimeout(opening);if(socket!==ws)return;socket=null;poseStream.reset();updatePlayback(false);
+  if(e.code===4002){saveIdentity(null);toast('连续 5 分钟无运动操作，已自动退出房间');pollPreJoinState();return}
+  if(e.code===4001){saveIdentity(null);toast('你已被房主踢出比赛');pollPreJoinState();return}
+  if(e.code===1006&&attempt>=2){
+   fetch('/api/'+roomQuery('state'),{cache:'no-store'}).then(r=>r.json()).then(s=>{
+    if(!s.players.some(p=>p.id===identity?.id)){saveIdentity(null);toast('房间会话已失效，请重新加入');pollPreJoinState()}
+   }).catch(()=>{});
+  }
   $('connection').textContent=navigator.onLine?'断线重连中':'网络已断开';$('dot').classList.remove('online');
   $('podium-status').textContent='连接中断 · 显示最后收到的成绩';podiumKey='';keys.clear();controlGate.reset();
-  if(navigator.onLine)reconnectTimer=setTimeout(connect,reconnectDelay(attempt++));
+  if(navigator.onLine&&identity?.token)reconnectTimer=setTimeout(connect,reconnectDelay(attempt++));
  };
 }
 window.addEventListener('online',()=>{attempt=0;connect()});
@@ -185,7 +203,7 @@ function buildTrack(){
  }
  trackBatches.clear();
 }
-box(2,0,-.045,16,12,.08,0x334633);box(2.4,0,-.015,6.4,3.3,.02,0x505d50);for(let l=0;l<3;l++){let y=(l-1)*1.1;box(2.4,y,-.002,6.4,1.02,.01,l%2?0x647262:0x5d6a5b);for(let x=0;x<5;x+=.4)box(x,y+.53,.006,.2,.012,.005,0xd5e0c7);box(-.08,y,.008,.025,1,.006,0xd7ff5f);for(let i=0;i<8;i++)for(let j=0;j<2;j++)box(5+j*.08,y-.48+i*.12,.009,.08,.12,.006,(i+j)%2?0x1f2921:0xedf3df)}
+box(2,0,-.045,16,12,.08,0x334633);box(2.4,0,-.015,6.4,currentMeta.solo?1.2:3.3,.02,0x505d50);for(let l=0;l<currentMeta.max;l++){let y=laneY(l);box(2.4,y,-.002,6.4,1.02,.01,l%2?0x647262:0x5d6a5b);for(let x=0;x<5;x+=.4)box(x,y+.53,.006,.2,.012,.005,0xd5e0c7);box(-.08,y,.008,.025,1,.006,0xd7ff5f);for(let i=0;i<8;i++)for(let j=0;j<2;j++)box(5+j*.08,y-.48+i*.12,.009,.08,.12,.006,(i+j)%2?0x1f2921:0xedf3df)}
 buildTrack();
 let originalMeshes=null,geometryRequest=null;
 async function fetchGeometry(){
@@ -224,14 +242,14 @@ function animate(now){
   const sample=d.buffer.sample(now);if(!sample)continue;
   const {a,b,alpha}=sample;
   d.parts.forEach((mesh,i)=>{
-   const o=i*7;mesh.position.set(THREE.MathUtils.lerp(a.poses[o],b.poses[o],alpha),THREE.MathUtils.lerp(a.poses[o+1],b.poses[o+1],alpha)+(d.lane-1)*1.1,THREE.MathUtils.lerp(a.poses[o+2],b.poses[o+2],alpha));
+   const o=i*7;mesh.position.set(THREE.MathUtils.lerp(a.poses[o],b.poses[o],alpha),THREE.MathUtils.lerp(a.poses[o+1],b.poses[o+1],alpha)+laneY(d.lane),THREE.MathUtils.lerp(a.poses[o+2],b.poses[o+2],alpha));
    qa.fromArray(a.poses,o+3);qb.fromArray(b.poses,o+3);mesh.quaternion.slerpQuaternions(qa,qb,alpha);
   });
   d.pos.set(THREE.MathUtils.lerp(a.pos[0],b.pos[0],alpha),THREE.MathUtils.lerp(a.pos[1],b.pos[1],alpha),THREE.MathUtils.lerp(a.pos[2],b.pos[2],alpha));
-  d.ring.position.x=d.pos.x;d.ring.position.y=d.pos.y+(d.lane-1)*1.1;
+  d.ring.position.x=d.pos.x;d.ring.position.y=d.pos.y+laneY(d.lane);
  }
  const followed=ducks.get(identity?.id)||ducks.values().next().value;
- if(view==='follow'&&followed){lookTarget.set(followed.pos.x+.25,followed.pos.y+(followed.lane-1)*1.1,.12);cameraTarget.set(lookTarget.x-1.1*zoom,lookTarget.y-1.5*zoom,lookTarget.z+zoom)}
+ if(view==='follow'&&followed){lookTarget.set(followed.pos.x+.25,followed.pos.y+laneY(followed.lane),.12);cameraTarget.set(lookTarget.x-1.1*zoom,lookTarget.y-1.5*zoom,lookTarget.z+zoom)}
  else{lookTarget.set(2,0,0);cameraTarget.set(-1.5,-5.6,5.4)}
  camera.position.lerp(cameraTarget,1-Math.exp(-5*dt));camera.lookAt(lookTarget);
  renderer.render(scene,camera);
@@ -251,4 +269,5 @@ function animate(now){
  }
 
 }
+setInterval(pollPreJoinState,3000);
 updateRoomChrome();updatePanels();connect();requestAnimationFrame(animate);

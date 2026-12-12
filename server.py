@@ -15,7 +15,12 @@ from records import RecordBook
 ROOT = Path(__file__).resolve().parent
 COLORS = ['#d7ff5f', '#5ad5ff', '#ff8aaf']
 MAX_PLAYERS = 3
-ROOMS = (('room-1', '1 号房间'), ('room-2', '2 号房间'))
+SOLO_ROOM_COUNT = 25
+ROOMS = (
+    ('room-1', '3 人对战房 1', 3, 'versus'),
+    ('room-2', '3 人对战房 2', 3, 'versus'),
+    *tuple((f'solo-{i}', f'单人房 {i:02d}', 1, 'solo') for i in range(1, SOLO_ROOM_COUNT + 1)),
+)
 DEFAULT_ROOM = ROOMS[0][0]
 DT = .02
 IDLE_TIMEOUT = 300.
@@ -47,14 +52,15 @@ class Runner:
         self.conn.close()
 
 class Arena:
-    def __init__(self, runtime, data_dir=None, *, record_book=None, room_id=DEFAULT_ROOM, room_name='1 号房间', rooms_summary=None, on_record=None):
+    def __init__(self, runtime, data_dir=None, *, record_book=None, room_id=DEFAULT_ROOM, room_name='3 人对战房 1', max_players=MAX_PLAYERS, mode='versus', on_record=None):
         self.runtime = runtime
         self.data_dir = Path(data_dir) if data_dir is not None else ROOT/'data'
         self.record_book = record_book if record_book is not None else RecordBook(self.data_dir/'records.sqlite3')
         self.records = self.record_book.top()
         self.room_id = room_id
         self.room_name = room_name
-        self._rooms_summary = rooms_summary
+        self.max_players = max_players
+        self.mode = mode
         self._on_record = on_record
         self.session_id = secrets.token_hex(16)
         self.players = {}
@@ -68,6 +74,7 @@ class Arena:
         self.race = 0
         self.countdown = 0
         self.lock = asyncio.Lock()
+        self._wake = asyncio.Event()
         self.geometry = None
         self.rtf = 1.
         self.host_missing_since = None
@@ -78,15 +85,14 @@ class Arena:
                 return p
         raise web.HTTPUnauthorized(text='请先加入比赛')
     def summary(self):
-        player_ws = {p['ws'] for p in self.players.values() if p['ws'] is not None}
-        spectators = max(0, len(self.sockets) - len(player_ws))
         return {
             'id': self.room_id,
             'name': self.room_name,
+            'mode': self.mode,
             'players': len(self.players),
-            'max_players': MAX_PLAYERS,
-            'spectators': spectators,
+            'max_players': self.max_players,
             'phase': self.phase,
+            'available': self.phase == 'lobby' and len(self.players) < self.max_players,
         }
     def state(self):
         players = []
@@ -94,8 +100,7 @@ class Arena:
             s = p.get('state', {})
             players.append({k:p[k] for k in ('id','name','lane','color','ready','model','status','finish','connected','max_speed','reverse_speed','speed_source')} | s)
         players.sort(key=lambda p: (0 if p['finish'] is not None else 1, p['finish'] if p['finish'] is not None else -p.get('pos',[0])[0]))
-        return {'type':'state', 'room':self.room_id, 'room_name':self.room_name,
-                'rooms':self._rooms_summary() if self._rooms_summary else [self.summary()],
+        return {'type':'state', 'room':self.room_id, 'room_name':self.room_name, 'mode':self.mode, 'max_players':self.max_players,
                 'phase':self.phase, 'time':round(self.tick*DT,2), 'race':self.race,
                 'countdown':max(0, self.countdown-time.monotonic()), 'host':self.host, 'players':players,
                 'rtf':round(self.rtf,2), 'distance':5, 'limit':60, 'records':self.records}
@@ -127,13 +132,14 @@ class Arena:
         if not name:
             raise web.HTTPBadRequest(text='请输入昵称')
         async with self.lock:
-            if self.phase != 'lobby' or len(self.players) >= MAX_PLAYERS:
-                raise web.HTTPConflict(text='比赛已开始或房间已满（最多 3 人）')
+            if self.phase != 'lobby' or len(self.players) >= self.max_players:
+                raise web.HTTPConflict(text=f'比赛已开始或房间已满（最多 {self.max_players} 人）')
             pid, token = secrets.token_hex(6), secrets.token_urlsafe(24)
-            lane = next(i for i in range(MAX_PLAYERS) if all(p['lane'] != i for p in self.players.values()))
+            lane = next(i for i in range(self.max_players) if all(p['lane'] != i for p in self.players.values()))
             self.players[pid] = dict(id=pid, token=token, name=name, lane=lane, color=COLORS[lane], ready=False,
                 max_speed=.6, reverse_speed=.35, speed_source='default', model=None, status='waiting', finish=None, connected=False, runner=None, state={}, vx=0., yaw=0., last=0., target=[0.,0.], ws=None, last_motion=time.monotonic())
             self.host = self.host or pid
+            self._wake.set()
         return web.json_response({'id':pid,'token':token})
     async def model(self, request):
         p = self.auth(request)
@@ -251,13 +257,22 @@ class Arena:
         allowed_origins = {f'{request.scheme}://{request.host}', f'https://{request.host}'}
         if origin and origin not in allowed_origins:
             raise web.HTTPForbidden(text='不允许跨站连接')
+        token = request.query.get('token', '')
+        if not token:
+            raise web.HTTPForbidden(text='本服暂不支持观战，请先加入房间')
+        p = next((q for q in self.players.values() if secrets.compare_digest(q['token'], token)), None)
+        if not p:
+            raise web.HTTPUnauthorized(text='身份已失效，请重新加入房间')
         ws = web.WebSocketResponse(heartbeat=10, max_msg_size=2048)
         await ws.prepare(request)
+        old = p['ws']
+        p.update(ws=ws, connected=True)
+        if old is not None and old is not ws:
+            await old.close()
         self.sockets.add(ws)
         queue = asyncio.Queue(maxsize=1)
         self.outboxes[ws] = (queue, {"packed-v1":1,"packed-v2":2}.get(request.query.get("format"),0))
         sender = asyncio.create_task(self.send_states(ws, queue))
-        p = None
         try:
             async for msg in ws:
                 if msg.type != WSMsgType.TEXT: continue
@@ -268,11 +283,7 @@ class Arena:
                     elif data.get('type') == 'auth':
                         candidate = next((q for q in self.players.values() if secrets.compare_digest(q['token'],str(data.get('token','')))),None)
                         if not candidate: await ws.send_json({'type':'error','message':'身份已失效，请重新加入'}); continue
-                        if p and p is not candidate: continue
-                        p = candidate
-                        old = p['ws']
-                        p.update(ws=ws, connected=True)
-                        if old is not None and old is not ws: await old.close()
+                        if candidate is not p: continue
                     elif data.get('type') == 'control' and p and p['ws'] is ws:
                         import math
                         vx, yaw = float(data.get('vx',0)), float(data.get('yaw',0))
@@ -359,7 +370,14 @@ class Arena:
                 await self.broadcast()
                 self.last_broadcast = now
                 self.last_broadcast_phase = self.phase
-            await asyncio.sleep(max(.001, DT-(time.monotonic()-begin)))
+            if self.phase == 'lobby' and not self.players and not self.outboxes:
+                self._wake.clear()
+                try:
+                    await asyncio.wait_for(self._wake.wait(), timeout=.2)
+                except asyncio.TimeoutError:
+                    pass
+            else:
+                await asyncio.sleep(max(.001, DT-(time.monotonic()-begin)))
 
 
 def make_app(runtime, data_dir=None):
@@ -371,8 +389,8 @@ def make_app(runtime, data_dir=None):
     def sync_records(top):
         for r in rooms.values():
             r.records = top
-    for rid, rname in ROOMS:
-        rooms[rid] = Arena(runtime, base_data, record_book=shared_records, room_id=rid, room_name=rname, rooms_summary=rooms_summary, on_record=sync_records)
+    for rid, rname, max_p, mode in ROOMS:
+        rooms[rid] = Arena(runtime, base_data, record_book=shared_records, room_id=rid, room_name=rname, max_players=max_p, mode=mode, on_record=sync_records)
     def get_room(request):
         rid = request.query.get('room') or DEFAULT_ROOM
         room = rooms.get(rid)

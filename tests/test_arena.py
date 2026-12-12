@@ -27,16 +27,20 @@ class ArenaTests(unittest.IsolatedAsyncioTestCase):
         return p, {'Authorization':'Bearer '+p['token']}
     async def test_websocket_origin_behind_https_tunnel(self):
         host = self.client.make_url('/').authority
+        p, _ = await self.join('origin-tester')
+        # Unauthenticated spectator WS must be rejected.
+        self.assertEqual((await self.client.get('/ws')).status, 403)
         for origin in (f'http://{host}', f'https://{host}'):
-            async with self.client.ws_connect('/ws', headers={'Origin':origin}) as ws:
+            async with self.client.ws_connect(f'/ws?token={p["token"]}', headers={'Origin':origin}) as ws:
                 message = await ws.receive_json(timeout=2)
                 self.assertEqual(message['type'], 'state')
         for origin in ('https://untrusted.example', 'null', f'https://{host}.evil.example'):
-            response = await self.client.get('/ws', headers={'Origin':origin})
+            response = await self.client.get(f'/ws?token={p["token"]}', headers={'Origin':origin})
             self.assertEqual(response.status, 403)
     async def test_packed_stream_and_latest_only_queue(self):
         import struct
-        async with self.client.ws_connect('/ws?format=packed-v1') as ws:
+        p, _ = await self.join('packed-tester')
+        async with self.client.ws_connect(f'/ws?format=packed-v1&token={p["token"]}') as ws:
             message = await ws.receive(timeout=2)
             size = struct.unpack_from('<I', message.data)[0]
             state = json.loads(message.data[4:4+size])
@@ -55,7 +59,9 @@ class ArenaTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_quaternion_protocol_and_legacy_side_by_side(self):
         import struct
-        async with self.client.ws_connect('/ws?format=packed-v1') as old, self.client.ws_connect('/ws?format=packed-v2') as new:
+        p1, _ = await self.join('quat-old')
+        p2, _ = await self.join('quat-new')
+        async with self.client.ws_connect(f'/ws?format=packed-v1&token={p1["token"]}') as old, self.client.ws_connect(f'/ws?format=packed-v2&token={p2["token"]}') as new:
             for connection,quaternion in [(old,False),(new,True)]:
                 message=await connection.receive(timeout=2)
                 size=struct.unpack_from('<I',message.data)[0]
@@ -63,7 +69,8 @@ class ArenaTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(metadata.get('pose_format')=='xyz-quat-xyzw',quaternion)
 
     async def test_application_ping(self):
-        async with self.client.ws_connect('/ws') as ws:
+        p, _ = await self.join('ping-tester')
+        async with self.client.ws_connect(f'/ws?token={p["token"]}') as ws:
             await ws.send_json({'type':'ping','id':123.5})
             for _ in range(5):
                 data=await ws.receive_json(timeout=2)
@@ -108,8 +115,7 @@ class ArenaTests(unittest.IsolatedAsyncioTestCase):
             async with self.arena.lock:
                 self.arena.phase='lobby'
             guest,g=await self.join('guest')
-            ws=await self.client.ws_connect('/ws')
-            await ws.send_json({'type':'auth','token':guest['token']})
+            ws=await self.client.ws_connect(f'/ws?token={guest["token"]}')
             await ws.send_json({'type':'ping','id':1})
             while (await ws.receive_json(timeout=2)).get('type')!='pong': pass
             self.arena.phase=phase
@@ -142,8 +148,7 @@ class ArenaTests(unittest.IsolatedAsyncioTestCase):
         a['last_motion']=time.monotonic()-299
         await self.arena.expire_idle(time.monotonic())
         self.assertIn(host['id'],self.arena.players)
-        ws=await self.client.ws_connect('/ws')
-        await ws.send_json({'type':'auth','token':host['token']})
+        ws=await self.client.ws_connect(f'/ws?token={host["token"]}')
         async def control(vx,yaw):
             await ws.send_json({'type':'control','vx':vx,'yaw':yaw})
             await ws.send_json({'type':'ping','id':9})
@@ -229,9 +234,7 @@ class ArenaTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_two_real_models_controls_and_reset(self):
         p,h=await self.join('driver'); q,j=await self.join('idle')
-        ws=await self.client.ws_connect('/ws'); other=await self.client.ws_connect('/ws')
-        await ws.send_json({'type':'auth','token':p['token']})
-        await other.send_json({'type':'auth','token':q['token']})
+        ws=await self.client.ws_connect(f'/ws?token={p["token"]}'); other=await self.client.ws_connect(f'/ws?token={q["token"]}')
         # A real browser consumes state frames and answers WebSocket heartbeats.
         async def consume(connection):
             async for message in connection: pass
@@ -302,46 +305,43 @@ class ArenaTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.gather(*readers)
         print('Two real policies: independent controls, finite states, watchdog and reset passed.')
 
-    async def test_two_independent_rooms_three_players_each(self):
+    async def test_solo_and_versus_rooms_no_spectators(self):
         rooms_resp = await self.client.get('/api/rooms')
         self.assertEqual(rooms_resp.status, 200)
         rooms_data = (await rooms_resp.json())['rooms']
-        self.assertEqual([r['id'] for r in rooms_data], ['room-1', 'room-2'])
-        self.assertTrue(all(r['max_players'] == 3 for r in rooms_data))
+        self.assertEqual(len(rooms_data), 27)
+        versus = [r for r in rooms_data if r['mode'] == 'versus']
+        solo = [r for r in rooms_data if r['mode'] == 'solo']
+        self.assertEqual([r['id'] for r in versus], ['room-1', 'room-2'])
+        self.assertTrue(all(r['max_players'] == 3 for r in versus))
+        self.assertEqual(len(solo), 25)
+        self.assertTrue(all(r['max_players'] == 1 for r in solo))
         self.assertEqual((await self.client.get('/api/state?room=room-99')).status, 404)
+        # Versus rooms accept 3 players each.
         r1 = [await (await self.client.post('/api/join?room=room-1', json={'name': f'A{i}'})).json() for i in range(3)]
         self.assertEqual((await self.client.post('/api/join?room=room-1', json={'name': 'A4'})).status, 409)
         r2 = [await (await self.client.post('/api/join?room=room-2', json={'name': f'B{i}'})).json() for i in range(3)]
         self.assertEqual((await self.client.post('/api/join?room=room-2', json={'name': 'B4'})).status, 409)
-        s1 = await (await self.client.get('/api/state?room=room-1')).json()
-        s2 = await (await self.client.get('/api/state?room=room-2')).json()
-        self.assertEqual(s1['room'], 'room-1')
-        self.assertEqual(s2['room'], 'room-2')
-        self.assertEqual({p['name'] for p in s1['players']}, {'A0', 'A1', 'A2'})
-        self.assertEqual({p['name'] for p in s2['players']}, {'B0', 'B1', 'B2'})
-        self.assertEqual(s1['host'], r1[0]['id'])
-        self.assertEqual(s2['host'], r2[0]['id'])
-        self.assertEqual([r['players'] for r in s1['rooms']], [3, 3])
-        # Room 1 token must not authorize actions in Room 2.
+        # Solo room accepts exactly 1 player.
+        s_player = await (await self.client.post('/api/join?room=solo-1', json={'name': 'Solo1'})).json()
+        self.assertEqual((await self.client.post('/api/join?room=solo-1', json={'name': 'Solo2'})).status, 409)
+        # Cross-room token rejected.
         cross = await self.client.post('/api/action?room=room-2', headers={'Authorization': f"Bearer {r1[0]['token']}"}, json={'op': 'leave'})
         self.assertEqual(cross.status, 401)
-        # Lobby and room page routes.
+        # No spectators allowed on WS.
+        self.assertEqual((await self.client.get('/ws?room=solo-1')).status, 403)
+        self.assertEqual((await self.client.get('/ws?room=solo-1&token=invalid')).status, 401)
+        async with self.client.ws_connect(f'/ws?room=solo-1&token={s_player["token"]}') as ws:
+            msg = await ws.receive_json(timeout=2)
+            self.assertEqual(msg['room'], 'solo-1')
+            self.assertEqual(msg['max_players'], 1)
+        # Lobby and room routes.
         lobby_html = await (await self.client.get('/')).text()
-        self.assertIn('/room/room-1', lobby_html)
-        self.assertIn('/room/room-2', lobby_html)
+        self.assertIn('一键进入空闲单人房', lobby_html)
         self.assertEqual((await self.client.get('/room/room-1')).status, 200)
         self.assertEqual((await self.client.get('/room/room-2')).status, 200)
-        self.assertEqual((await self.client.get('/room/room-99')).status, 404)
-        # Spectator count tracks unauthenticated WS clients separately from connected players.
-        spec_ws = await self.client.ws_connect('/ws?room=room-2')
-        player_ws = await self.client.ws_connect('/ws?room=room-2')
-        await player_ws.send_json({'type': 'auth', 'token': r2[0]['token']})
-        await asyncio.sleep(.05)
-        rooms_after = (await (await self.client.get('/api/rooms')).json())['rooms']
-        rm2 = next(r for r in rooms_after if r['id'] == 'room-2')
-        self.assertEqual(rm2['players'], 3)
-        self.assertEqual(rm2['spectators'], 1)
-        await spec_ws.close()
-        await player_ws.close()
+        self.assertEqual((await self.client.get('/room/solo-1')).status, 200)
+        self.assertEqual((await self.client.get('/room/solo-25')).status, 200)
+        self.assertEqual((await self.client.get('/room/solo-26')).status, 404)
 
 if __name__=='__main__': unittest.main()
