@@ -89,7 +89,7 @@ function renderPodium(s){
  const key=JSON.stringify(s.records||[]);if(key===podiumKey)return;podiumKey=key;
  const records=s.records||[];
  $('podium-status').textContent=records.length?'历史最快完赛纪录 · 永久保存':'等待首个完赛纪录';
- for(let i=0;i<3;i++){
+ for(let i=0;i<6;i++){
   const record=records[i];
   $('top-name-'+i).textContent=record?.name||'虚位以待';
   $('top-name-'+i).title=record?.name||'';

@@ -30,7 +30,7 @@ class RecordBook:
             cursor = db.execute('INSERT OR IGNORE INTO finishes (race_id,player_id,name,model,finish,recorded_at_ns) VALUES (?,?,?,?,?,?)',
                 (race_id,player['id'],player['name'],player.get('model'),finish,time.time_ns()))
             return cursor.rowcount == 1
-    def top(self):
+    def top(self, limit=6):
         with self.connect() as db:
             db.row_factory = sqlite3.Row
-            return [dict(row) for row in db.execute('SELECT name,model,finish,recorded_at_ns FROM finishes ORDER BY finish ASC, id ASC LIMIT 3')]
+            return [dict(row) for row in db.execute('SELECT name,model,finish,recorded_at_ns FROM finishes ORDER BY finish ASC, id ASC LIMIT ?', (limit,))]
