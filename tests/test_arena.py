@@ -361,4 +361,30 @@ class ArenaTests(unittest.IsolatedAsyncioTestCase):
         s_after = await (await self.client.get('/api/state?room=solo-1')).json()
         self.assertEqual(s_after['players'], [])
 
+    async def test_64_dim_policy_upload_and_inference(self):
+        import numpy as np, onnx
+        from onnx import helper, TensorProto
+        w = np.zeros((64, 14), dtype=np.float32)
+        w_init = helper.make_tensor('W', TensorProto.FLOAT, [64, 14], w.flatten().tolist())
+        node = helper.make_node('MatMul', ['obs', 'W'], ['actions'])
+        graph = helper.make_graph(
+            [node], 'policy64',
+            [helper.make_tensor_value_info('obs', TensorProto.FLOAT, [1, 64])],
+            [helper.make_tensor_value_info('actions', TensorProto.FLOAT, [1, 14])],
+            [w_init],
+        )
+        model = helper.make_model(graph, opset_imports=[helper.make_opsetid('', 17)])
+        model.ir_version = 8
+        p, h = await self.join('policy64-tester')
+        r = await self.client.post(
+            '/api/model',
+            headers=h | {'X-Policy-Contract': 'microduck-61-v1', 'X-Model-Name-Encoded': quote('test_64d.onnx', safe='')},
+            data=model.SerializeToString(),
+        )
+        self.assertEqual(r.status, 200, await r.text())
+        self.assertEqual(self.arena.players[p['id']]['model'], 'test_64d.onnx')
+        step_res = await asyncio.to_thread(self.arena.players[p['id']]['runner'].call, {'op': 'step', 'vx': 0.3, 'yaw': 0.0})
+        self.assertIn('state', step_res)
+        self.assertEqual(len(step_res['state']['pos']), 3)
+
 if __name__=='__main__': unittest.main()

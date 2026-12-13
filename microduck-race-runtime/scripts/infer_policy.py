@@ -218,12 +218,14 @@ class PolicyInference:
                  sitstand_onnx_path=None,
                  kick_left_onnx_path=None, kick_right_onnx_path=None,
                  roulade_onnx_path=None,
-                 kick_duration=3.0, roulade_duration=2.0):
+                 kick_duration=3.0, roulade_duration=2.0,
+                 include_base_lin_vel=False):
         self.bam_ctrl = bam_ctrl  # bam.mujoco.MujocoController (None = legacy position actuators)
         self.model = model
         self.data = data
         self.action_scale = action_scale
         self.use_projected_gravity = use_projected_gravity
+        self.include_base_lin_vel = include_base_lin_vel
         self.delay_min_lag = delay_min_lag
         self.delay_max_lag = delay_max_lag
         self.switch_threshold = switch_threshold
@@ -368,6 +370,7 @@ class PolicyInference:
         # yaw frame) and optional ball freejoint (present in scene_ball.xml).
         _trunk_jid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, "trunk_base_freejoint")
         self._trunk_qpos_adr = int(model.jnt_qposadr[_trunk_jid])
+        self._trunk_qvel_adr = int(model.jnt_dofadr[_trunk_jid])
         _ball_jid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, "ball_free")
         if _ball_jid >= 0:
             self.ball_qpos_adr = int(model.jnt_qposadr[_ball_jid])
@@ -639,6 +642,12 @@ class PolicyInference:
         world_gravity = np.array([0.0, 0.0, -1.0], dtype=np.float32)
         return self.quat_rotate_inverse(quat, world_gravity)
 
+    def get_base_lin_vel(self):
+        """Get trunk_base linear velocity in body frame (matches mjlab root_link_lin_vel_b)."""
+        quat = self.data.xquat[self.trunk_base_id].copy().astype(np.float32)
+        world_lin_vel = self.data.qvel[self._trunk_qvel_adr:self._trunk_qvel_adr + 3].copy().astype(np.float32)
+        return self.quat_rotate_inverse(quat, world_lin_vel)
+
     def get_base_ang_vel(self):
         """Get base angular velocity from IMU gyro sensor."""
         sensor_adr = self.model.sensor_adr[self.imu_ang_vel_id]
@@ -666,6 +675,9 @@ class PolicyInference:
         Total: 51D
         """
         obs = []
+
+        if self.include_base_lin_vel:
+            obs.append(self.get_base_lin_vel())
 
         obs.append(self.get_base_ang_vel())
 

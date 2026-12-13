@@ -48,8 +48,9 @@ def worker(conn, runtime, policy_path):
                                    use_projected_gravity=True, new_cmd_obs=True,
                                    delay_min_lag=1, delay_max_lag=1)
             ins, outs = p.walking_session.get_inputs(), p.walking_session.get_outputs()
-            if len(ins) != 1 or ins[0].shape != [1, 61] or ins[0].type != 'tensor(float)' or len(outs) != 1 or outs[0].shape != [1, 14]:
-                raise ValueError('需要 float32 [1,61] 输入和 [1,14] 输出的统一步行策略')
+            if len(ins) != 1 or ins[0].shape not in ([1, 61], [1, 64]) or ins[0].type != 'tensor(float)' or len(outs) != 1 or outs[0].shape != [1, 14]:
+                raise ValueError('需要 float32 [1,61] 或 [1,64] 输入和 [1,14] 输出的统一步行策略')
+            p.include_base_lin_vel = (ins[0].shape == [1, 64])
             d.qpos[:3] = [0, 0, .125]
             d.qpos[3:7] = [1, 0, 0, 0]
             d.qpos[p.joint_qpos_indices] = p.default_pose
